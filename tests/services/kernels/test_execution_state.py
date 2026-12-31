@@ -156,6 +156,85 @@ async def test_execution_state_after_restarting_busy_kernel(jp_fetch, jp_ws_fetc
     assert km.get_kernel(kid).execution_state == "idle"
 
 
+async def test_first_output_after_restarting_busy_kernel(
+    jp_fetch, jp_ws_fetch, jp_serverapp, caplog
+):
+    r = await jp_fetch("api", "kernels", method="POST", allow_nonstandard_methods=True)
+    kid = json.loads(r.body.decode())["id"]
+
+    ws = await jp_ws_fetch("api", "kernels", kid, "channels")
+    # Ignore the interrupt the restart sends, so the kernel is killed while busy. The kernel
+    # reports "busy" before it runs the cell, so wait until the cell says it is ready.
+    message_id = await execute(
+        ws,
+        "import signal, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "print('ready')\n"
+        "while True:\n\ttime.sleep(1)",
+    )
+    await wait_for_output(ws, message_id, "ready")
+    km = jp_serverapp.kernel_manager
+    while km.get_kernel(kid).execution_state != "busy":
+        await asyncio.sleep(0.1)
+    ws.close()
+
+    restarted = await km.restart_kernel(kid)
+    assert km.get_kernel(kid).execution_state != "busy"
+
+    # A front end reconnects as soon as the kernel restarts. Its websocket must be nudged,
+    # so that IOPub is connected before the first cell runs and its output is not lost.
+    caplog.clear()
+    with caplog.at_level("DEBUG", logger=jp_serverapp.log.name):
+        ws = await jp_ws_fetch("api", "kernels", kid, "channels")
+        message_id = await execute(ws, "print('first output')")
+        await wait_for_output(ws, message_id, "first output")
+        ws.close()
+    assert f"Nudge: not nudging busy kernel {kid}" not in caplog.messages
+    await restarted
+
+
+async def execute(ws, code):
+    """Send an execute_request for ``code`` and return its message id."""
+    message_id = uuid.uuid1().hex
+    await ws.write_message(
+        json.dumps(
+            {
+                "channel": "shell",
+                "header": {
+                    "date": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+                    "session": uuid.uuid1().hex,
+                    "msg_id": message_id,
+                    "msg_type": "execute_request",
+                    "username": "",
+                    "version": "5.2",
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {
+                    "code": code,
+                    "silent": False,
+                    "allow_stdin": False,
+                    "stop_on_error": True,
+                },
+                "buffers": [],
+            }
+        )
+    )
+    return message_id
+
+
+async def wait_for_output(ws, message_id, text):
+    """Wait until the cell run by ``message_id`` prints ``text``."""
+    while True:
+        msg = json.loads(await asyncio.wait_for(ws.read_message(), timeout=60))
+        if (
+            msg["parent_header"].get("msg_id") == message_id
+            and msg["msg_type"] == "stream"
+            and text in msg["content"]["text"]
+        ):
+            return
+
+
 async def get_execution_state(kid, jp_fetch):
     # There is an inherent race condition when getting the kernel execution status
     # where we might fetch the status right before an expected state change occurs.
